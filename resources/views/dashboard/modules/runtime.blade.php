@@ -27,6 +27,39 @@
         .dark .leaflet-control-layers-toggle::after {
             color: #0f172a;
         }
+
+        .latest-earthquake-marker {
+            align-items: center;
+            background: #f97316;
+            border: 3px solid #ffffff;
+            border-radius: 9999px;
+            box-shadow: 0 0 0 7px rgba(249, 115, 22, 0.32), 0 0 24px rgba(249, 115, 22, 0.85);
+            color: #ffffff;
+            display: flex;
+            font-size: 10px;
+            font-weight: 900;
+            height: 34px;
+            justify-content: center;
+            letter-spacing: 0;
+            line-height: 1;
+            width: 34px;
+        }
+
+        .latest-earthquake-tooltip {
+            background: #ffffff;
+            border: 0;
+            border-radius: 9999px;
+            box-shadow: 0 8px 18px rgba(15, 23, 42, 0.24);
+            color: #9a3412;
+            font-size: 11px;
+            font-weight: 900;
+            letter-spacing: 0;
+            padding: 5px 9px;
+        }
+
+        .latest-earthquake-tooltip::before {
+            border-top-color: #ffffff;
+        }
     </style>
 
     <div
@@ -196,17 +229,18 @@
             ];
         };
 
-        const dashboardAddRadarPulse = (lat, lng, baseRadius, color, popup) => {
+        const dashboardAddRadarPulse = (lat, lng, baseRadius, color, popup, isLatest = false) => {
             let currentRadius = 0;
             let animationFrameId;
+            const pulseColor = isLatest ? '#f97316' : color;
 
             const circle = L.circle([lat, lng], {
                 radius: 0,
-                color,
-                weight: 1,
-                opacity: 0.8,
-                fillColor: color,
-                fillOpacity: 0.15,
+                color: pulseColor,
+                weight: isLatest ? 3 : 1,
+                opacity: isLatest ? 1 : 0.8,
+                fillColor: pulseColor,
+                fillOpacity: isLatest ? 0.22 : 0.15,
             }).bindPopup(popup).addTo(dashboardMarkerGroup);
 
             const animate = () => {
@@ -221,7 +255,7 @@
                 const progress = currentRadius / baseRadius;
 
                 circle.setStyle({
-                    fillOpacity: 0.75 * (1 - progress),
+                    fillOpacity: (isLatest ? 0.9 : 0.75) * (1 - progress),
                     opacity: 1 * (1 - progress),
                 });
 
@@ -248,13 +282,23 @@
 
             const mapEvents = [...events]
                 .sort((first, second) => Number(second.timestamp ?? 0) - Number(first.timestamp ?? 0))
+                .filter((event) => Number.isFinite(Number(event.latitude)) && Number.isFinite(Number(event.longitude)))
                 .slice(0, 10);
 
-            mapEvents.forEach((event) => {
+            const latestIcon = L.divIcon({
+                className: '',
+                html: '<div class="latest-earthquake-marker">NEW</div>',
+                iconAnchor: [17, 17],
+                iconSize: [34, 34],
+                popupAnchor: [0, -18],
+            });
+
+            mapEvents.forEach((event, index) => {
                 const latitude = Number(event.latitude);
                 const longitude = Number(event.longitude);
                 const magnitude = Number(event.magnitude);
                 const rangeKm = Number(event.rangeKm);
+                const isLatest = index === 0;
 
                 if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
                     return;
@@ -263,6 +307,7 @@
                 const color = dashboardMagnitudeColor(magnitude);
                 const popup = `
                     <div style="min-width: 190px">
+                        ${isLatest ? '<div style="margin-bottom: 6px; font-size: 11px; font-weight: 800; color: #ea580c;">LATEST EARTHQUAKE</div>' : ''}
                         <strong>M${dashboardEscapeHtml(event.magnitude)} ${dashboardEscapeHtml(event.place)}</strong>
                         <div>${dashboardEscapeHtml(event.time)}</div>
                         <div>Depth: ${dashboardEscapeHtml(event.depth)}</div>
@@ -270,8 +315,6 @@
                         <div>${dashboardEscapeHtml(event.tsunamiStatus ?? 'No tsunami warning')}</div>
                     </div>
                 `;
-
-                dashboardAddRadarPulse(latitude, longitude, Math.max(rangeKm, 1) * 1000, color, popup);
 
                 if (dashboardSettings.heatmap && dashboardHeatmapGroup) {
                     L.circle([latitude, longitude], {
@@ -281,6 +324,30 @@
                         fillColor: color,
                         fillOpacity: Math.min(0.42, 0.12 + (magnitude / 20)),
                     }).addTo(dashboardHeatmapGroup);
+                }
+
+                dashboardAddRadarPulse(latitude, longitude, Math.max(rangeKm, 1) * 1000, color, popup, isLatest);
+
+                if (isLatest) {
+                    L.circleMarker([latitude, longitude], {
+                        radius: Math.max(18, Math.min(28, magnitude * 4)),
+                        color: '#ffffff',
+                        weight: 3,
+                        fillColor: '#f97316',
+                        fillOpacity: 0.28,
+                    }).bindPopup(popup).addTo(dashboardMarkerGroup);
+
+                    L.marker([latitude, longitude], {
+                        icon: latestIcon,
+                        zIndexOffset: 1000,
+                    }).bindPopup(popup).bindTooltip('LATEST', {
+                        permanent: true,
+                        direction: 'top',
+                        offset: [0, -20],
+                        className: 'latest-earthquake-tooltip',
+                    }).addTo(dashboardMarkerGroup);
+
+                    return;
                 }
 
                 L.circleMarker([latitude, longitude], {
