@@ -9,6 +9,25 @@
             crossorigin=""
         />
         <style>
+            .leaflet-control-layers-toggle {
+                background-image: none !important;
+                position: relative;
+            }
+
+            .leaflet-control-layers-toggle::after {
+                align-items: center;
+                color: #0f172a;
+                content: "...";
+                display: flex;
+                font-size: 18px;
+                font-weight: 700;
+                inset: 0;
+                justify-content: center;
+                letter-spacing: 1px;
+                line-height: 1;
+                position: absolute;
+            }
+
             .latest-earthquake-marker {
                 align-items: center;
                 background: #f97316;
@@ -44,6 +63,13 @@
         </style>
     </head>
     <body class="min-h-screen bg-[#071311] text-white antialiased">
+        <div
+            id="landing-earthquake-toast"
+            class="pointer-events-none fixed right-4 top-20 z-[1100] hidden max-w-sm rounded-lg border border-orange-200 bg-white p-4 text-sm text-zinc-800 shadow-lg"
+            role="status"
+            aria-live="polite"
+        ></div>
+
         <main class="min-h-screen">
             <section class="relative min-h-screen overflow-hidden">
                 <div class="absolute inset-0 bg-[linear-gradient(135deg,#071311_0%,#0f172a_48%,#102a2a_100%)]"></div>
@@ -105,7 +131,16 @@
                                         <h2 class="text-lg font-semibold">Live earthquake map</h2>
                                         <p class="text-sm text-zinc-300">Markers show epicenters; circles show estimated range in kilometers.</p>
                                     </div>
-                                    <span class="w-fit rounded-full bg-red-400/15 px-3 py-1 text-xs font-semibold text-red-100">{{ $highPriorityCount }} high priority</span>
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <button
+                                            id="landing-enable-alerts"
+                                            type="button"
+                                            class="rounded-lg border border-orange-200 bg-orange-400 px-3 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-orange-300"
+                                        >
+                                            Enable alerts
+                                        </button>
+                                        <span class="w-fit rounded-full bg-red-400/15 px-3 py-1 text-xs font-semibold text-red-100">{{ $highPriorityCount }} high priority</span>
+                                    </div>
                                 </div>
 
                                 <div class="relative h-[34rem] lg:h-full">
@@ -113,7 +148,7 @@
                                     <div class="pointer-events-none absolute bottom-4 left-4 right-4 z-[500] grid gap-3 md:grid-cols-3">
                                         <div class="rounded-lg border border-white/10 bg-zinc-950/75 p-3 backdrop-blur">
                                             <p class="text-xs text-zinc-400">Most recent</p>
-                                            <p class="mt-1 truncate font-semibold">{{ $events[0]['place'] ?? 'No recent earthquake' }}</p>
+                                            <p id="landing-most-recent-place" class="mt-1 truncate font-semibold">{{ $events[0]['place'] ?? 'No recent earthquake' }}</p>
                                         </div>
                                         <div class="rounded-lg border border-white/10 bg-zinc-950/75 p-3 backdrop-blur">
                                             <p class="text-xs text-zinc-400">Strongest</p>
@@ -319,7 +354,16 @@
             crossorigin=""
         ></script>
         <script>
-            const earthquakeEvents = @json($events);
+            let earthquakeEvents = @json($events);
+            const earthquakeFeedUrl = @json(route('home.feed'));
+            let knownEarthquakeEventIds = new Set(earthquakeEvents.map((event) => event.id).filter(Boolean));
+            let earthquakeMapIsFetching = false;
+            let earthquakeMapPollTimer;
+            let landingAudioContext;
+            let landingAudioUnlocked = false;
+            let landingAlertSoundTimer;
+            let landingAlertSoundStopTimer;
+            let landingActiveSoundNodes = [];
 
             try {
                 const savedSettings = JSON.parse(localStorage.getItem('alogPinasDashboardSettings') || '{}');
@@ -363,6 +407,149 @@
                 "'": '&#039;',
             }[character]));
 
+            const updateLandingAlertButton = () => {
+                const button = document.getElementById('landing-enable-alerts');
+
+                if (!button) {
+                    return;
+                }
+
+                button.textContent = landingAudioUnlocked ? 'Alerts enabled' : 'Enable alerts';
+                button.disabled = landingAudioUnlocked;
+                button.classList.toggle('bg-teal-300', landingAudioUnlocked);
+                button.classList.toggle('border-teal-100', landingAudioUnlocked);
+                button.classList.toggle('hover:bg-teal-200', landingAudioUnlocked);
+                button.classList.toggle('bg-orange-400', !landingAudioUnlocked);
+                button.classList.toggle('border-orange-200', !landingAudioUnlocked);
+                button.classList.toggle('hover:bg-orange-300', !landingAudioUnlocked);
+                button.classList.toggle('cursor-default', landingAudioUnlocked);
+            };
+
+            const unlockLandingAlertSound = async () => {
+                const AudioContext = window.AudioContext || window.webkitAudioContext;
+
+                if (!AudioContext) {
+                    return false;
+                }
+
+                landingAudioContext ??= new AudioContext();
+
+                if (landingAudioContext.state === 'suspended') {
+                    await landingAudioContext.resume();
+                }
+
+                landingAudioUnlocked = landingAudioContext.state === 'running';
+                updateLandingAlertButton();
+
+                return landingAudioUnlocked;
+            };
+
+            const stopLandingAlertSound = () => {
+                window.clearInterval(landingAlertSoundTimer);
+                window.clearTimeout(landingAlertSoundStopTimer);
+                landingAlertSoundTimer = null;
+                landingAlertSoundStopTimer = null;
+
+                landingActiveSoundNodes.forEach(({ oscillator, gain }) => {
+                    try {
+                        const stopAt = landingAudioContext?.currentTime ?? 0;
+                        gain.gain.cancelScheduledValues(stopAt);
+                        gain.gain.setTargetAtTime(0.0001, stopAt, 0.03);
+                        oscillator.stop(stopAt + 0.08);
+                    } catch {
+                        return;
+                    }
+                });
+                landingActiveSoundNodes = [];
+            };
+
+            const playLandingAlertSoundPattern = () => {
+                const now = landingAudioContext.currentTime;
+                const tones = [
+                    [880, now, 0.18],
+                    [660, now + 0.25, 0.2],
+                    [980, now + 0.52, 0.24],
+                ];
+
+                tones.forEach(([frequency, start, duration]) => {
+                    const oscillator = landingAudioContext.createOscillator();
+                    const gain = landingAudioContext.createGain();
+
+                    oscillator.type = 'sine';
+                    oscillator.frequency.setValueAtTime(frequency, start);
+                    gain.gain.setValueAtTime(0.0001, start);
+                    gain.gain.exponentialRampToValueAtTime(0.2, start + 0.02);
+                    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+
+                    oscillator.connect(gain);
+                    gain.connect(landingAudioContext.destination);
+                    oscillator.start(start);
+                    oscillator.stop(start + duration + 0.04);
+
+                    landingActiveSoundNodes.push({ oscillator, gain });
+                    oscillator.addEventListener('ended', () => {
+                        landingActiveSoundNodes = landingActiveSoundNodes.filter((node) => node.oscillator !== oscillator);
+                    });
+                });
+            };
+
+            const playLandingAlertSound = async (durationMs = 10000) => {
+                if (!landingAudioUnlocked) {
+                    return;
+                }
+
+                await unlockLandingAlertSound();
+
+                if (!landingAudioContext || !landingAudioUnlocked) {
+                    return;
+                }
+
+                stopLandingAlertSound();
+                playLandingAlertSoundPattern();
+                landingAlertSoundTimer = window.setInterval(playLandingAlertSoundPattern, 1200);
+                landingAlertSoundStopTimer = window.setTimeout(stopLandingAlertSound, durationMs);
+            };
+
+            const showLandingToast = (event) => {
+                const toast = document.getElementById('landing-earthquake-toast');
+
+                if (!toast) {
+                    return;
+                }
+
+                toast.innerHTML = `
+                    <p class="font-semibold text-orange-700">New earthquake detected</p>
+                    <p class="mt-1">M${escapeHtml(event.magnitude)} ${escapeHtml(event.place)}</p>
+                    <p class="mt-1 text-xs text-zinc-500">${escapeHtml(event.time)} | ${escapeHtml(event.depth)}</p>
+                    ${landingAudioUnlocked ? '<button id="landing-toast-stop-sound" type="button" class="pointer-events-auto mt-3 rounded-lg border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700">Stop sound</button>' : ''}
+                `;
+                toast.classList.remove('hidden');
+
+                document.getElementById('landing-toast-stop-sound')?.addEventListener('click', stopLandingAlertSound);
+
+                window.setTimeout(() => {
+                    toast.classList.add('hidden');
+                }, 9000);
+            };
+
+            const notifyLandingNewEarthquake = (event) => {
+                showLandingToast(event);
+                playLandingAlertSound();
+            };
+
+            const setupLandingAlertButton = () => {
+                const button = document.getElementById('landing-enable-alerts');
+
+                if (!button) {
+                    return;
+                }
+
+                updateLandingAlertButton();
+                button.addEventListener('click', async () => {
+                    await unlockLandingAlertSound();
+                });
+            };
+
             const initializeEarthquakeMap = () => {
                 const mapElement = document.getElementById('earthquake-map');
 
@@ -398,11 +585,18 @@
 
                 const markerGroup = L.featureGroup().addTo(map);
 
-                const activeRadarCircles = [];
+                const radarCleanups = [];
+
+                const clearMapEvents = () => {
+                    radarCleanups.forEach((cleanup) => cleanup());
+                    radarCleanups.length = 0;
+                    markerGroup.clearLayers();
+                };
 
                 function addRadarPulse(lat, lng, baseRadius, color, popup, isLatest = false) {
                     let currentRadius = 0;
                     const pulseColor = isLatest ? '#f97316' : color;
+                    let animationFrameId;
 
                     const circle = L.circle([lat, lng], {
                         radius: 0,
@@ -412,8 +606,6 @@
                         fillColor: pulseColor,
                         fillOpacity: isLatest ? 0.22 : 0.15,
                     }).bindPopup(popup).addTo(markerGroup);
-
-                    activeRadarCircles.push(circle);
 
                     function animate() {
                         currentRadius += baseRadius / 70;
@@ -431,16 +623,12 @@
                             opacity: 1 * (1 - progress),
                         });
 
-                        requestAnimationFrame(animate);
+                        animationFrameId = requestAnimationFrame(animate);
                     }
 
                     animate();
+                    radarCleanups.push(() => cancelAnimationFrame(animationFrameId));
                 }
-
-                const mapEvents = [...earthquakeEvents]
-                    .sort((first, second) => Number(second.timestamp ?? 0) - Number(first.timestamp ?? 0))
-                    .filter((event) => Number.isFinite(Number(event.latitude)) && Number.isFinite(Number(event.longitude)))
-                    .slice(0, 10);
 
                 const latestIcon = L.divIcon({
                     className: '',
@@ -450,75 +638,85 @@
                     popupAnchor: [0, -18],
                 });
 
-                mapEvents.forEach((event, index) => {
-                    const latitude = Number(event.latitude);
-                    const longitude = Number(event.longitude);
-                    const magnitude = Number(event.magnitude);
-                    const rangeKm = Number(event.rangeKm);
-                    const isLatest = index === 0;
+                const renderMapEvents = (events, shouldFitBounds = false) => {
+                    clearMapEvents();
 
-                    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-                        return;
+                    const mapEvents = [...events]
+                        .sort((first, second) => Number(second.timestamp ?? 0) - Number(first.timestamp ?? 0))
+                        .filter((event) => Number.isFinite(Number(event.latitude)) && Number.isFinite(Number(event.longitude)))
+                        .slice(0, 10);
+
+                    const mostRecentPlace = document.getElementById('landing-most-recent-place');
+
+                    if (mostRecentPlace) {
+                        mostRecentPlace.textContent = mapEvents[0]?.place ?? 'No recent earthquake';
                     }
 
-                    const color = magnitudeColor(magnitude);
-                    const popup = `
-                        <div style="min-width: 190px">
-                            ${isLatest ? '<div style="margin-bottom: 6px; font-size: 11px; font-weight: 800; color: #ea580c;">LATEST EARTHQUAKE</div>' : ''}
-                            <strong>M${escapeHtml(event.magnitude)} ${escapeHtml(event.place)}</strong>
-                            <div>${escapeHtml(event.time)}</div>
-                            <div>Depth: ${escapeHtml(event.depth)}</div>
-                            <div>Range: ${escapeHtml(event.rangeKm)} km</div>
-                        </div>
-                    `;
+                    mapEvents.forEach((event, index) => {
+                        const latitude = Number(event.latitude);
+                        const longitude = Number(event.longitude);
+                        const magnitude = Number(event.magnitude);
+                        const rangeKm = Number(event.rangeKm);
+                        const isLatest = index === 0;
 
-                    // L.circle([latitude, longitude], {
-                    //     radius: Math.max(rangeKm, 1) * 1000,
-                    //     color,
-                    //     weight: 1,
-                    //     opacity: 0.75,
-                    //     fillColor: color,
-                    //     fillOpacity: 0.14,
-                    // }).bindPopup(popup).addTo(markerGroup);
-                    addRadarPulse(
-                        latitude,
-                        longitude,
-                        Math.max(rangeKm, 1) * 1000,
-                        color,
-                        popup,
-                        isLatest
-                    );
+                        const color = magnitudeColor(magnitude);
+                        const popup = `
+                            <div style="min-width: 190px">
+                                ${isLatest ? '<div style="margin-bottom: 6px; font-size: 11px; font-weight: 800; color: #ea580c;">LATEST EARTHQUAKE</div>' : ''}
+                                <strong>M${escapeHtml(event.magnitude)} ${escapeHtml(event.place)}</strong>
+                                <div>${escapeHtml(event.time)}</div>
+                                <div>Depth: ${escapeHtml(event.depth)}</div>
+                                <div>Range: ${escapeHtml(event.rangeKm)} km</div>
+                            </div>
+                        `;
 
-                    if (isLatest) {
+                        addRadarPulse(
+                            latitude,
+                            longitude,
+                            Math.max(rangeKm, 1) * 1000,
+                            color,
+                            popup,
+                            isLatest
+                        );
+
+                        if (isLatest) {
+                            L.circleMarker([latitude, longitude], {
+                                radius: Math.max(18, Math.min(28, magnitude * 4)),
+                                color: '#ffffff',
+                                weight: 3,
+                                fillColor: '#f97316',
+                                fillOpacity: 0.28,
+                            }).bindPopup(popup).addTo(markerGroup);
+
+                            L.marker([latitude, longitude], {
+                                icon: latestIcon,
+                                zIndexOffset: 1000,
+                            }).bindPopup(popup).bindTooltip('LATEST', {
+                                permanent: true,
+                                direction: 'top',
+                                offset: [0, -20],
+                                className: 'latest-earthquake-tooltip',
+                            }).addTo(markerGroup);
+
+                            return;
+                        }
+
                         L.circleMarker([latitude, longitude], {
-                            radius: Math.max(18, Math.min(28, magnitude * 4)),
+                            radius: Math.max(7, Math.min(15, magnitude * 2.4)),
                             color: '#ffffff',
-                            weight: 3,
-                            fillColor: '#f97316',
-                            fillOpacity: 0.28,
+                            weight: 2,
+                            fillColor: color,
+                            fillOpacity: 0.95,
                         }).bindPopup(popup).addTo(markerGroup);
+                    });
 
-                        L.marker([latitude, longitude], {
-                            icon: latestIcon,
-                            zIndexOffset: 1000,
-                        }).bindPopup(popup).bindTooltip('LATEST', {
-                            permanent: true,
-                            direction: 'top',
-                            offset: [0, -20],
-                            className: 'latest-earthquake-tooltip',
-                        }).addTo(markerGroup);
-
-                        return;
+                    if (shouldFitBounds && markerGroup.getLayers().length > 0) {
+                        map.fitBounds(markerGroup.getBounds(), {
+                            padding: [32, 32],
+                            maxZoom: 7,
+                        });
                     }
-
-                    L.circleMarker([latitude, longitude], {
-                        radius: Math.max(7, Math.min(15, magnitude * 2.4)),
-                        color: '#ffffff',
-                        weight: 2,
-                        fillColor: color,
-                        fillOpacity: 0.95,
-                    }).bindPopup(popup).addTo(markerGroup);
-                });
+                };
 
                 L.control.layers({
                     Standard: standardLayer,
@@ -528,21 +726,55 @@
                 }, {
                     'Earthquake ranges': markerGroup,
                 }, {
-                    collapsed: false,
+                    collapsed: true,
                     position: 'topright',
                 }).addTo(map);
 
-                if (markerGroup.getLayers().length > 0) {
-                    map.fitBounds(markerGroup.getBounds(), {
-                        padding: [32, 32],
-                        maxZoom: 7,
-                    });
-                }
+                renderMapEvents(earthquakeEvents, true);
+
+                const fetchFeed = async () => {
+                    if (earthquakeMapIsFetching) {
+                        return;
+                    }
+
+                    earthquakeMapIsFetching = true;
+
+                    try {
+                        const response = await fetch(earthquakeFeedUrl, {
+                            headers: {
+                                Accept: 'application/json',
+                            },
+                        });
+
+                        if (!response.ok) {
+                            return;
+                        }
+
+                        const feed = await response.json();
+                        earthquakeEvents = Array.isArray(feed.events) ? feed.events : [];
+                        renderMapEvents(earthquakeEvents, false);
+                        earthquakeEvents
+                            .filter((event) => event.id && !knownEarthquakeEventIds.has(event.id))
+                            .forEach((event) => notifyLandingNewEarthquake(event));
+                        knownEarthquakeEventIds = new Set(earthquakeEvents.map((event) => event.id).filter(Boolean));
+                    } catch {
+                        return;
+                    } finally {
+                        earthquakeMapIsFetching = false;
+                    }
+                };
+
+                earthquakeMapPollTimer = window.setInterval(fetchFeed, 30000);
+                window.setTimeout(fetchFeed, 3000);
             };
 
             if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', initializeEarthquakeMap);
+                document.addEventListener('DOMContentLoaded', () => {
+                    setupLandingAlertButton();
+                    initializeEarthquakeMap();
+                });
             } else {
+                setupLandingAlertButton();
                 initializeEarthquakeMap();
             }
         </script>
